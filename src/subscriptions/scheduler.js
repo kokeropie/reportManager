@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const { nextRun } = require('./schedule');
 const { resolveUnder, safeName } = require('./service');
+const { RESTORE_MISSED } = require('./restoreGate');
 const { FOLDER_BLOCKED_FOR_OWNER_SQL } = require('../folders/access');
 const { writeCsv } = require('../export/csv');
 const { writeXlsx } = require('../export/xlsx');
@@ -10,6 +11,8 @@ const { writeXlsx } = require('../export/xlsx');
 const MAX_FAILURES = 5; // consecutive failures before a subscription pauses itself
 const MAX_SLEEP_MS = 5 * 60 * 1000; // safety net: also picks up changes made by another copy of the app
 const MIN_SLEEP_MS = 1000;
+const HOLD_RETRY_MS = 30 * 1000; // how often held subscriptions are looked at again
+const BATCH = 20; // runs started per tick
 
 const p2 = (n) => String(n).padStart(2, '0');
 const stamp = (d) => `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
@@ -34,11 +37,14 @@ async function writeFile(abs, format, data) {
   return fs.statSync(abs).size;
 }
 
-function createScheduler({ db, runs, audit, outputDir, retentionDays = 30, keepFiles = 7, now = () => new Date(), log = console, onFileSaved = () => {} }) {
+// gate (see restoreGate.js) may hold a due subscription back, or have it recorded as failed without running it.
+function createScheduler({ db, runs, audit, outputDir, retentionDays = 30, keepFiles = 7, now = () => new Date(), log = console, onFileSaved = () => {}, gate = null }) {
   let busy = false;
   let timer = null;
   let lastCleanup = 0;
   const running = new Map(); // subscription id -> start time of the run in progress (this process only)
+  let held = new Set(); // ids the gate told to wait at the last tick
+  let onlyHeld = false; // nothing else is left to start, so there is no hurry to look again
 
   async function record(sub, started, fields) {
     await db.query(
@@ -48,6 +54,11 @@ function createScheduler({ db, runs, audit, outputDir, retentionDays = 30, keepF
         file: fields.file ?? null, size: fields.size ?? null, error: fields.error ? String(fields.error).slice(0, 500) : null }
     );
     const failed = fields.status !== 'ok';
+    if (fields.notCounted) { // shown as failed, but it is not the subscription's fault: no step towards auto-pause
+      await db.query('UPDATE subscriptions SET last_run_at = @started, last_status = @status, last_error = @error WHERE id = @id',
+        { id: sub.id, started, status: fields.status, error: String(fields.error).slice(0, 500) });
+      return;
+    }
     await db.query(
       `UPDATE subscriptions SET last_run_at = @started, last_status = @status, last_error = @error,
          enabled = CASE WHEN @failed = 1 AND failures + 1 >= @max THEN 0 ELSE enabled END,
@@ -76,8 +87,16 @@ function createScheduler({ db, runs, audit, outputDir, retentionDays = 30, keepF
     try { await executeInner(sub, started); } finally { running.delete(sub.id); }
   }
 
+  const eventOf = (sub) => ({ userId: sub.user_id, username: sub.username, action: 'scheduled-run', reportId: sub.report_id, reportName: sub.report_name, params: JSON.parse(sub.params) });
+
+  async function skip(sub, at) {
+    log.error(`Subscription ${sub.id} not run: ${RESTORE_MISSED}`);
+    await record(sub, at, { status: 'error', error: RESTORE_MISSED, notCounted: true });
+    await audit.log({ ...eventOf(sub), status: 'error', error: RESTORE_MISSED });
+  }
+
   async function executeInner(sub, started) {
-    const event = { userId: sub.user_id, username: sub.username, action: 'scheduled-run', reportId: sub.report_id, reportName: sub.report_name, params: JSON.parse(sub.params) };
+    const event = eventOf(sub);
     try {
       if (sub.user_disabled) throw Object.assign(new Error('The owner account is disabled'), { fatal: true });
       if ((sub.folder_is_system || sub.folder_blocked) && sub.role !== 'admin') throw Object.assign(new Error('The owner can no longer open this report'), { fatal: true });
@@ -109,18 +128,31 @@ function createScheduler({ db, runs, audit, outputDir, retentionDays = 30, keepF
       const t = now();
       const due = await db.query(
         `SELECT s.*, r.name AS report_name, u.username, u.role, u.disabled AS user_disabled, f.is_system AS folder_is_system,
-                ${FOLDER_BLOCKED_FOR_OWNER_SQL} AS folder_blocked
+                ${FOLDER_BLOCKED_FOR_OWNER_SQL} AS folder_blocked,
+                c.type AS conn_type, c.host AS conn_host, c.port AS conn_port, c.database_name AS conn_db
          FROM subscriptions s
          JOIN users u ON u.id = s.user_id JOIN reports r ON r.id = s.report_id JOIN folders f ON f.id = r.folder_id
-         WHERE s.enabled = 1 AND s.next_run_at <= @now ORDER BY s.next_run_at LIMIT 20`, { now: t });
+         LEFT JOIN connections c ON c.id = r.connection_id
+         WHERE s.enabled = 1 AND s.next_run_at <= @now ORDER BY s.next_run_at LIMIT 500`, { now: t });
+      // 500, not one batch: held subscriptions stay due and must not crowd out the ones that can run.
+      const decide = gate && due.length ? await gate(t) : () => 'run';
       const claimed = [];
+      const waiting = new Set();
+      let backlog = false;
       for (const s of due) {
+        const verdict = decide(s);
+        if (verdict === 'wait') { waiting.add(s.id); continue; }
+        if (verdict === 'run' && claimed.length >= BATCH) { backlog = true; continue; }
         let next;
         try { next = nextRun(JSON.parse(s.schedule), t); } catch (e) { log.error(`Subscription ${s.id} has a bad schedule`); continue; }
         const got = await db.query('UPDATE subscriptions SET next_run_at = @next WHERE id = @id AND enabled = 1 AND next_run_at = @old',
           { id: s.id, next, old: s.next_run_at });
-        if (got.affectedRows) claimed.push(s);
+        if (!got.affectedRows) continue;
+        if (verdict === 'skip') await skip(s, t).catch((e) => log.error(`Subscription ${s.id} could not be marked: ${e.message}`));
+        else claimed.push(s);
       }
+      held = waiting;
+      onlyHeld = waiting.size > 0 && !backlog;
       await Promise.all(claimed.map((s) => execute(s).catch((e) => log.error('Subscription run crashed:', e.message))));
       if (t.getTime() - lastCleanup > 3600 * 1000) { lastCleanup = t.getTime(); await cleanup(t).catch((e) => log.error('Output cleanup failed:', e.message)); }
       return claimed.length;
@@ -142,6 +174,7 @@ function createScheduler({ db, runs, audit, outputDir, retentionDays = 30, keepF
 
   // How long to sleep: until the earliest enabled next_run_at, never longer than the safety cap.
   async function nextDelay() {
+    if (onlyHeld) return HOLD_RETRY_MS; // held ones are overdue, which would otherwise mean "look again at once"
     try {
       const row = await db.one('SELECT MIN(next_run_at) AS t FROM subscriptions WHERE enabled = 1');
       if (!row || !row.t) return MAX_SLEEP_MS;
@@ -167,6 +200,7 @@ function createScheduler({ db, runs, audit, outputDir, retentionDays = 30, keepF
   return {
     tick, cleanup, prune, nextDelay,
     runningSince: (id) => running.get(id) || null,
+    isHeld: (id) => held.has(id),
     start() {
       if (!stopped) return;
       stopped = false;

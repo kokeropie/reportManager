@@ -166,7 +166,8 @@ export async function renderSubscriptions() {
       h('td', {}, s.name, s.folder ? h('div', { class: 'muted' }, (s.folderMissing ? 'Deleted folder: ' : 'Folder: ') + s.folder + (s.folderMissing ? ' - press Edit and choose a new folder' : '')) : ''),
       h('td', {}, h('a', { href: '#/report/' + s.reportId }, s.reportName)),
       h('td', {}, s.scheduleText, h('div', { class: 'muted' }, s.format.toUpperCase())),
-      h('td', {}, s.enabled ? when(s.nextRunAt) : h('span', { class: 'badge warn' }, s.folderMissing ? 'On hold: folder deleted' : 'Paused')),
+      h('td', {}, s.enabled ? when(s.nextRunAt) : h('span', { class: 'badge warn' }, s.folderMissing ? 'On hold: folder deleted' : 'Paused'),
+        s.waitingForRestore ? h('div', { class: 'muted' }, 'Waiting for the database restore') : ''),
       h('td', {}, s.lastStatus ? (s.lastStatus === 'ok' ? 'OK ' : 'Failed ') + when(s.lastRunAt) : '-',
         s.lastError ? h('div', { class: 'muted' }, s.lastError) : ''),
       h('td', { class: 'actions' },
@@ -183,14 +184,14 @@ export async function renderSubscriptions() {
   }
   drawRows();
 
-  // Tick the clock every second; while something runs, ask the server every 2s and redraw only the rows, so an
-  // open Edit form or History stays put.
+  // Tick the clock every second; while something runs or waits, ask the server every 2s and redraw only the rows,
+  // so an open Edit form or History stays put.
   let ticks = 0;
   let asking = false;
   const timer = setInterval(async () => {
     if (!document.body.contains(box)) return clearInterval(timer);
     paint();
-    if (asking || ++ticks % 2 || !(manual.size || list.some((s) => s.runningSince))) return;
+    if (asking || ++ticks % 2 || !(manual.size || list.some((s) => s.runningSince || s.waitingForRestore))) return;
     asking = true;
     try {
       const asked = Date.now();

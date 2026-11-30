@@ -46,20 +46,21 @@ function cleanParams(input) {
   return out;
 }
 
-function publicSub(r, runningSince = null) {
+function publicSub(r, runningSince = null, held = false) {
   const schedule = JSON.parse(r.schedule);
   return {
     id: r.id, reportId: r.report_id, reportName: r.report_name, name: r.name, format: r.format,
     params: JSON.parse(r.params), schedule, scheduleText: describe(schedule), folder: r.folder,
     enabled: !!r.enabled, nextRunAt: r.next_run_at, lastRunAt: r.last_run_at, lastStatus: r.last_status, lastError: r.last_error,
     failures: r.failures, folderMissing: !!r.folder_missing, runningSince,
+    waitingForRestore: !!(held && r.enabled),
   };
 }
 
 const SELECT = `SELECT s.*, r.name AS report_name FROM subscriptions s JOIN reports r ON r.id = s.report_id`;
 
-function createSubscriptionService({ db, reports, outputDir, now = () => new Date(), onChange = () => {}, runningSince = () => null }) {
-  const pub = (r) => publicSub(r, runningSince(r.id));
+function createSubscriptionService({ db, reports, outputDir, now = () => new Date(), onChange = () => {}, runningSince = () => null, waitingForRestore = () => false }) {
+  const pub = (r) => publicSub(r, runningSince(r.id), waitingForRestore(r.id));
   const userRoot = (userId) => resolveUnder(outputDir, String(parseInt(userId, 10)));
 
   // Reports in the admin-only Connection folder do not exist for viewers.

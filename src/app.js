@@ -19,6 +19,7 @@ const { createAuditRouter } = require('./audit/routes');
 const { createSubscriptionService } = require('./subscriptions/service');
 const { createSubscriptionsRouter } = require('./subscriptions/routes');
 const { createScheduler } = require('./subscriptions/scheduler');
+const { createRestoreGate } = require('./subscriptions/restoreGate');
 const { createSharePointSync } = require('./sharepoint/sync');
 const { createGraphClient } = require('./sharepoint/graph');
 const { createTimingLog } = require('./dbsync/timingLog');
@@ -90,8 +91,10 @@ function createApp({ db, config, execute: executeOverride, pools: poolsOverride 
   const onFileSaved = () => { if (sharepoint) sharepoint.kick(); };
   config.onFileSaved = onFileSaved;
 
-  const scheduler = createScheduler({ db, runs, audit, outputDir: config.outputDir, retentionDays: config.outputRetentionDays, keepFiles: config.subscriptionKeepFiles, onFileSaved });
-  const subs = createSubscriptionService({ db, reports, outputDir: config.outputDir, onChange: () => scheduler.wake(), runningSince: scheduler.runningSince });
+  // Reports reading a database that DB Sync reloads wait for the restore (dbsyncRunner is created just below).
+  const gate = createRestoreGate({ db, syncing: () => !!(dbsyncRunner.busy && dbsyncRunner.busy.kind === 'sync') });
+  const scheduler = createScheduler({ db, runs, audit, outputDir: config.outputDir, retentionDays: config.outputRetentionDays, keepFiles: config.subscriptionKeepFiles, onFileSaved, gate });
+  const subs = createSubscriptionService({ db, reports, outputDir: config.outputDir, onChange: () => scheduler.wake(), runningSince: scheduler.runningSince, waitingForRestore: scheduler.isHeld });
 
   const dbsync = createDbSyncService({ db, encryptionKey: config.encryptionKey });
   const dbsyncRunner = createRunner({ db, service: dbsync, timingLog: createTimingLog({ dir: config.logDir }) });
