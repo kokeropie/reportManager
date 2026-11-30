@@ -17,24 +17,41 @@ const BATCH = 20; // runs started per tick
 const p2 = (n) => String(n).padStart(2, '0');
 const stamp = (d) => `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
 
+// Claims a file name nobody else is using: "name.ext", else "name (2).ext", and so on. Two runs with the same name in
+// the same second must not share a file. Creating the .tmp exclusively is the claim, so it also holds between runs
+// that are writing at the same time.
+function claimName(abs) {
+  const ext = path.extname(abs);
+  const stem = abs.slice(0, abs.length - ext.length);
+  for (let n = 1; n <= 100; n++) {
+    const file = n === 1 ? abs : `${stem} (${n})${ext}`;
+    const tmp = file + '.tmp';
+    try { fs.closeSync(fs.openSync(tmp, 'wx')); } catch (e) { if (e.code === 'EEXIST') continue; throw e; }
+    if (!fs.existsSync(file)) return { file, tmp };
+    fs.unlinkSync(tmp);
+  }
+  throw new Error('Too many files with the same name in this folder');
+}
+
 // Writes to name.tmp and renames when complete, so a reader never sees a half-written file.
 // A write error (disk full) must reject: the writer may be waiting for a 'drain' that never comes.
+// Returns the file actually written (see claimName) and its size.
 async function writeFile(abs, format, data) {
-  const tmp = abs + '.tmp';
   fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const { file, tmp } = claimName(abs);
   const out = fs.createWriteStream(tmp);
   const finished = new Promise((resolve, reject) => { out.on('finish', resolve); out.on('error', reject); });
   finished.catch(() => {});
   try {
     const writing = format === 'csv' ? writeCsv(out, data.grid) : writeXlsx(out, data.grid, { sheetName: data.reportName });
     await Promise.all([writing, finished]);
-    fs.renameSync(tmp, abs);
+    fs.renameSync(tmp, file);
   } catch (e) {
     out.destroy();
     try { fs.unlinkSync(tmp); } catch (x) { /* nothing written */ }
     throw e;
   }
-  return fs.statSync(abs).size;
+  return { file, size: fs.statSync(file).size };
 }
 
 // gate (see restoreGate.js) may hold a due subscription back, or have it recorded as failed without running it.
@@ -105,8 +122,9 @@ function createScheduler({ db, runs, audit, outputDir, retentionDays = 30, keepF
       const root = resolveUnder(outputDir, String(sub.user_id));
       const abs = resolveUnder(root, rel);
       if (!abs) throw new Error('The folder is not allowed');
-      const size = await writeFile(abs, sub.format, data);
-      await record(sub, started, { status: 'ok', rows: data.grid.rowCount, file: rel, size });
+      const { file, size } = await writeFile(abs, sub.format, data);
+      const saved = [sub.folder, path.basename(file)].filter(Boolean).join('/'); // may carry " (2)"
+      await record(sub, started, { status: 'ok', rows: data.grid.rowCount, file: saved, size });
       try { onFileSaved(); } catch (e) { /* the push must never fail a run */ }
       await prune(sub).catch((e) => log.error(`Subscription ${sub.id} file cleanup failed: ${e.message}`));
       await audit.log({ ...event, rowCount: data.grid.rowCount });

@@ -58,6 +58,10 @@ test('export with saveTo writes the file under the user area', async () => {
     assert.strictEqual(r.body.saved, true);
     assert.ok(r.body.location.startsWith(path.join(dir, '5', 'Finance', 'Daily')));
     assert.match(fs.readFileSync(r.body.location, 'utf8'), /Hello/);
+    const again = await call(s, 'POST', '/reports/1/export?format=csv', { params: {}, saveTo: 'Finance/Daily' }); // usually the same second
+    assert.notStrictEqual(again.body.fileName, r.body.fileName);
+    assert.strictEqual(path.basename(again.body.location), again.body.fileName);
+    assert.ok(fs.existsSync(r.body.location) && fs.existsSync(again.body.location));
     assert.strictEqual((await call(s, 'POST', '/reports/1/export?format=csv', { params: {}, saveTo: '../6' })).status, 400);
   } finally { s.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

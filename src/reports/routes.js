@@ -1,4 +1,5 @@
 'use strict';
+const path = require('path');
 const express = require('express');
 const { requireAdmin } = require('../auth/middleware');
 const { writeCsv } = require('../export/csv');
@@ -147,9 +148,9 @@ function createReportsRouter({ reports, runs, cfg, audit }) {
       if (target) {
         const abs = resolveUnder(target.root, target.folder, base);
         if (!abs) return res.status(400).json({ error: 'The folder is not allowed' });
-        const size = await writeFile(abs, format, data);
+        const { file, size } = await writeFile(abs, format, data);
         if (cfg && cfg.onFileSaved) cfg.onFileSaved();
-        return res.json({ saved: true, folder: target.folder, fileName: base, location: abs, size, rowCount: data.grid.rowCount });
+        return res.json({ saved: true, folder: target.folder, fileName: path.basename(file), location: file, size, rowCount: data.grid.rowCount });
       }
       res.set({
         'Content-Type': format === 'csv' ? 'text/csv; charset=utf-8' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',

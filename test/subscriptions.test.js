@@ -116,11 +116,45 @@ test('writeFile produces a complete csv and xlsx, with no .tmp left', async () =
   const csv = path.join(dir, 'a', 'r.csv');
   const xlsx = path.join(dir, 'a', 'r.xlsx');
   await writeFile(csv, 'csv', { grid, reportName: 'R' });
-  const size = await writeFile(xlsx, 'xlsx', { grid, reportName: 'R' });
+  const { size, file } = await writeFile(xlsx, 'xlsx', { grid, reportName: 'R' });
+  assert.strictEqual(file, xlsx);
   assert.strictEqual(fs.readFileSync(csv, 'utf8'), '﻿A,B\r\nx,5\r\n');
   assert.ok(size > 1000);
   assert.strictEqual(fs.readFileSync(xlsx).slice(0, 2).toString(), 'PK');
   assert.deepStrictEqual(fs.readdirSync(path.join(dir, 'a')).sort(), ['r.csv', 'r.xlsx']);
+});
+
+test('writeFile never reuses a name: writes to the same path give separate complete files', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'same-'));
+  const target = path.join(dir, 'Same.csv');
+  const save = (text) => writeFile(target, 'csv', { grid: { ...grid, rows: [{ kind: 'detail', cells: [{ value: text }, { value: 1 }] }] }, reportName: 'R' });
+  const together = await Promise.all([save('first'), save('second')]);
+  const later = await save('third'); // an existing file is not overwritten either
+  assert.deepStrictEqual(fs.readdirSync(dir).sort(), ['Same (2).csv', 'Same (3).csv', 'Same.csv']);
+  assert.deepStrictEqual([...together, later].map((s) => fs.readFileSync(s.file, 'utf8').slice(1).split(',')[0]), ['first', 'second', 'third']);
+});
+
+test('two subscriptions with the same name and folder, run in the same second, each save their own file', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'twin-'));
+  const subs = [baseSub({ id: 1, report_id: 11 }), baseSub({ id: 2, report_id: 22 })];
+  const saved = [];
+  const db = {
+    query: async (sql, p) => {
+      if (/UPDATE subscriptions SET next_run_at/.test(sql)) return Object.assign([], { affectedRows: 1 });
+      if (/FROM subscriptions s/.test(sql)) return subs.map((s) => ({ ...s }));
+      if (/INSERT INTO subscription_runs/.test(sql)) saved.push(p);
+      return [];
+    },
+  };
+  const runs = { exportData: async (id) => ({ reportName: 'R', grid: { ...grid, rows: [{ kind: 'detail', cells: [{ value: 'report ' + id }, { value: 1 }] }] } }) };
+  const t = L(2026, 10, 8, 6, 0, 5);
+  await createScheduler({ db, runs, audit: { log: async () => {} }, outputDir: dir, now: () => t, log: quiet }).tick();
+  assert.deepStrictEqual(saved.map((r) => r.status), ['ok', 'ok'], saved.map((r) => r.error).join());
+  assert.strictEqual(new Set(saved.map((r) => r.file)).size, 2, 'each run remembers its own file');
+  for (const r of saved) {
+    const text = fs.readFileSync(path.join(dir, '7', r.file), 'utf8');
+    assert.ok(text.includes('report ' + subs.find((s) => s.id === r.sid).report_id), 'and the file holds that subscription\'s data');
+  }
 });
 
 test('writeFile rejects, not hangs, when the disk fills during a large file', async (t) => {
