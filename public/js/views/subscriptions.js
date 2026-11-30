@@ -1,13 +1,12 @@
 import { api, h } from '../api.js';
+import { runState, runLabel } from '../runState.js';
 
 const view = document.getElementById('view');
 const say = (box, text, ok) => { box.textContent = text; box.className = 'msg ' + (ok ? 'ok' : 'error'); };
 const when = (v) => (v ? new Date(v).toLocaleString() : '-');
 const size = (n) => (n === null || n === undefined ? '' : n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
-const elapsed = (since) => {
-  const sec = Math.max(0, Math.floor((Date.now() - new Date(since).getTime()) / 1000));
-  return Math.floor(sec / 60) + 'm ' + String(sec % 60).padStart(2, '0') + 's';
-};
+// "Run now" presses still being followed (subscription id -> press). Kept while the user visits other screens.
+const manual = new Map();
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 // The schedule fields, shared by the "Subscribe" panel in the report viewer. read() returns { schedule, folder, format, name }.
@@ -112,7 +111,7 @@ async function editPanel(s, onSaved) {
 }
 
 export async function renderSubscriptions() {
-  const list = await api('GET', '/subscriptions');
+  let list = await api('GET', '/subscriptions');
   const box = h('div', { class: 'msg', role: 'status' });
   const reload = () => { view.replaceChildren(); return renderSubscriptions(); };
   const act = (fn) => async () => { try { await fn(); await reload(); } catch (e) { say(box, e.message); } };
@@ -132,38 +131,81 @@ export async function renderSubscriptions() {
           h('td', {}, r.fileName ? h('a', { href: `/api/subscriptions/files/${r.id}/download` }, 'Download') : ''))))) : h('p', { class: 'muted' }, 'Nothing has run yet.')));
   }
 
-  const runningBadge = (since) => {
-    const b = h('div', {}, h('span', { class: 'badge running' }, 'Running ' + elapsed(since)));
-    b.firstChild.dataset.since = since;
-    return b;
-  };
-  if (list.some((s) => s.runningSince)) {
-    // Tick the clock every second; refetch every 5s so the badge clears when the run ends.
-    let n = 0;
-    const t = setInterval(() => {
-      if (!document.body.contains(box)) return clearInterval(t);
-      document.querySelectorAll('.badge.running').forEach((el) => { el.textContent = 'Running ' + elapsed(el.dataset.since); });
-      if (++n % 5 === 0) { clearInterval(t); reload(); }
-    }, 1000);
+  const buttons = new Map(); // subscription id -> its "Run now" button
+  const tbody = h('tbody', {});
+
+  // Puts the elapsed time on the buttons, and announces a pressed run once it has a result.
+  function paint() {
+    for (const s of list) {
+      const m = manual.get(s.id);
+      const state = runState(s, m);
+      if (m && state.phase === 'running') m.started = true;
+      if (m && (state.phase === 'done' || state.phase === 'idle')) manual.delete(s.id);
+      if (state.phase === 'done') say(box, state.ok ? `${s.name}: run finished. The file is in My files.` : `${s.name}: run failed. ${state.error || ''}`, state.ok);
+      const btn = buttons.get(s.id);
+      btn.textContent = runLabel(state, Date.now());
+      btn.disabled = state.phase === 'waiting' || state.phase === 'running';
+    }
   }
+
+  async function runNow(s) {
+    buttons.get(s.id).disabled = true;
+    try {
+      const row = await api('POST', `/subscriptions/${s.id}/run`);
+      manual.set(row.id, { since: Date.now(), before: row.lastRunAt, started: false });
+      list = list.map((x) => (x.id === row.id ? row : x));
+      say(box, '', true);
+      drawRows();
+    } catch (e) { say(box, e.message); paint(); }
+  }
+
+  const rowEl = (s) => {
+    const run = h('button', { onclick: () => runNow(s) }, 'Run now');
+    buttons.set(s.id, run);
+    return h('tr', {},
+      h('td', {}, s.name, s.folder ? h('div', { class: 'muted' }, (s.folderMissing ? 'Deleted folder: ' : 'Folder: ') + s.folder + (s.folderMissing ? ' - press Edit and choose a new folder' : '')) : ''),
+      h('td', {}, h('a', { href: '#/report/' + s.reportId }, s.reportName)),
+      h('td', {}, s.scheduleText, h('div', { class: 'muted' }, s.format.toUpperCase())),
+      h('td', {}, s.enabled ? when(s.nextRunAt) : h('span', { class: 'badge warn' }, s.folderMissing ? 'On hold: folder deleted' : 'Paused')),
+      h('td', {}, s.lastStatus ? (s.lastStatus === 'ok' ? 'OK ' : 'Failed ') + when(s.lastRunAt) : '-',
+        s.lastError ? h('div', { class: 'muted' }, s.lastError) : ''),
+      h('td', { class: 'actions' },
+        run, ' ',
+        h('button', { onclick: act(() => api('PUT', `/subscriptions/${s.id}`, { enabled: !s.enabled })) }, s.enabled ? 'Pause' : 'Resume'), ' ',
+        h('button', { onclick: () => edit(s) }, 'Edit'), ' ',
+        h('button', { onclick: () => showHistory(s) }, 'History'), ' ',
+        h('button', { onclick: () => { if (confirm(`Delete "${s.name}" and its saved files?`)) act(() => api('DELETE', '/subscriptions/' + s.id))(); } }, 'Delete')));
+  };
+  function drawRows() {
+    buttons.clear();
+    tbody.replaceChildren(...list.map(rowEl));
+    paint();
+  }
+  drawRows();
+
+  // Tick the clock every second; while something runs, ask the server every 2s and redraw only the rows, so an
+  // open Edit form or History stays put.
+  let ticks = 0;
+  let asking = false;
+  const timer = setInterval(async () => {
+    if (!document.body.contains(box)) return clearInterval(timer);
+    paint();
+    if (asking || ++ticks % 2 || !(manual.size || list.some((s) => s.runningSince))) return;
+    asking = true;
+    try {
+      const asked = Date.now();
+      const next = await api('GET', '/subscriptions');
+      const stale = [...manual.values()].some((m) => m.since > asked); // pressed while this answer was on its way
+      if (!stale && document.body.contains(box) && JSON.stringify(next) !== JSON.stringify(list)) { list = next; drawRows(); }
+    } catch (e) { /* try again on the next round */ }
+    asking = false;
+  }, 1000);
 
   view.append(
     h('div', { class: 'card' }, h('h2', {}, 'My subscriptions'),
       h('p', { class: 'muted' }, 'Open a report and press Subscribe to schedule it. Results are saved to your own files and are visible only to you.'),
       list.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Name', 'Report', 'Schedule', 'Next run', 'Last run', ''].map((t) => h('th', {}, t)))),
-        h('tbody', {}, list.map((s) => h('tr', {},
-          h('td', {}, s.name, s.folder ? h('div', { class: 'muted' }, (s.folderMissing ? 'Deleted folder: ' : 'Folder: ') + s.folder + (s.folderMissing ? ' - press Edit and choose a new folder' : '')) : ''),
-          h('td', {}, h('a', { href: '#/report/' + s.reportId }, s.reportName)),
-          h('td', {}, s.scheduleText, h('div', { class: 'muted' }, s.format.toUpperCase())),
-          h('td', {}, s.runningSince ? runningBadge(s.runningSince) : '', s.enabled ? when(s.nextRunAt) : h('span', { class: 'badge warn' }, s.folderMissing ? 'On hold: folder deleted' : 'Paused')),
-          h('td', {}, s.lastStatus ? (s.lastStatus === 'ok' ? 'OK ' : 'Failed ') + when(s.lastRunAt) : '-',
-            s.lastError ? h('div', { class: 'muted' }, s.lastError) : ''),
-          h('td', { class: 'actions' },
-            h('button', { onclick: act(async () => { await api('POST', `/subscriptions/${s.id}/run`); await new Promise((r) => setTimeout(r, 1800)); /* let the scheduler claim it so the badge shows */ }) }, 'Run now'), ' ',
-            h('button', { onclick: act(() => api('PUT', `/subscriptions/${s.id}`, { enabled: !s.enabled })) }, s.enabled ? 'Pause' : 'Resume'), ' ',
-            h('button', { onclick: () => edit(s) }, 'Edit'), ' ',
-            h('button', { onclick: () => showHistory(s) }, 'History'), ' ',
-            h('button', { onclick: () => { if (confirm(`Delete "${s.name}" and its saved files?`)) act(() => api('DELETE', '/subscriptions/' + s.id))(); } }, 'Delete')))))
+        tbody
       ) : h('p', {}, 'No subscriptions yet.'), box),
     editor, history);
 }
