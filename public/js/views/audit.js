@@ -1,4 +1,5 @@
 import { api, h } from '../api.js';
+import { dayStart } from '../dates.js';
 
 const view = document.getElementById('view');
 
@@ -21,7 +22,9 @@ export async function renderAudit() {
     h('label', {}, ' ', h('button', { class: 'primary', type: 'submit' }, 'Filter')));
 
   async function load() {
-    const qs = Object.entries(state).filter(([, v]) => v !== '' && v !== null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+    // From / To are whole local days: send when each starts here (the server adds a day to "to").
+    const query = { ...state, from: dayStart(state.from), to: dayStart(state.to) };
+    const qs = Object.entries(query).filter(([, v]) => v !== '' && v !== null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
     let data;
     try { data = await api('GET', '/audit?' + qs); } catch (e) { results.replaceChildren(h('p', { class: 'msg error' }, e.message)); return; }
     const pager = () => h('div', { class: 'row pager' },
