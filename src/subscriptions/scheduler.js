@@ -15,6 +15,7 @@ const p2 = (n) => String(n).padStart(2, '0');
 const stamp = (d) => `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
 
 // Writes to name.tmp and renames when complete, so a reader never sees a half-written file.
+// A write error (disk full) must reject: the writer may be waiting for a 'drain' that never comes.
 async function writeFile(abs, format, data) {
   const tmp = abs + '.tmp';
   fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -22,9 +23,8 @@ async function writeFile(abs, format, data) {
   const finished = new Promise((resolve, reject) => { out.on('finish', resolve); out.on('error', reject); });
   finished.catch(() => {});
   try {
-    if (format === 'csv') await writeCsv(out, data.grid);
-    else await writeXlsx(out, data.grid, { sheetName: data.reportName });
-    await finished;
+    const writing = format === 'csv' ? writeCsv(out, data.grid) : writeXlsx(out, data.grid, { sheetName: data.reportName });
+    await Promise.all([writing, finished]);
     fs.renameSync(tmp, abs);
   } catch (e) {
     out.destroy();

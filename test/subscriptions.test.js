@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { Writable } = require('stream');
 const { normalize, nextRun, describe } = require('../src/subscriptions/schedule');
 const { cleanFolder, resolveUnder, cleanParams } = require('../src/subscriptions/service');
 const { createScheduler, writeFile } = require('../src/subscriptions/scheduler');
@@ -120,6 +121,20 @@ test('writeFile produces a complete csv and xlsx, with no .tmp left', async () =
   assert.ok(size > 1000);
   assert.strictEqual(fs.readFileSync(xlsx).slice(0, 2).toString(), 'PK');
   assert.deepStrictEqual(fs.readdirSync(path.join(dir, 'a')).sort(), ['r.csv', 'r.xlsx']);
+});
+
+test('writeFile rejects, not hangs, when the disk fills during a large file', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'full-'));
+  t.mock.method(fs, 'createWriteStream', () => new Writable({
+    write(chunk, enc, cb) { setImmediate(cb, Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })); },
+  }));
+  const big = { ...grid, rows: Array.from({ length: 20000 }, () => grid.rows[0]) };
+  for (const format of ['csv', 'xlsx']) {
+    let timer;
+    const stuck = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error(`${format} write hung`)), 5000); });
+    await assert.rejects(Promise.race([writeFile(path.join(dir, `R.${format}`), format, { grid: big, reportName: 'R' }), stuck]), /ENOSPC/);
+    clearTimeout(timer);
+  }
 });
 
 function fakeDb(sub) {
