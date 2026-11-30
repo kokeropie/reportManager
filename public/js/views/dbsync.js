@@ -141,7 +141,7 @@ export async function renderDbSync() {
 
   view.append(
     h('div', { class: 'card' }, h('h2', {}, 'DB Sync'),
-      h('p', { class: 'muted' }, 'Copies the newest backup files from the backup server to the Ubuntu server, extracts them, restores them into MySQL, and deletes the files again later in the day. Passwords and private keys are stored encrypted.'),
+      h('p', { class: 'muted' }, 'Copies the newest backup files from the backup server to the Ubuntu server, extracts them and restores them into MySQL. Each extracted file is deleted as soon as its restore ends; the copied .sql.gz files are deleted later in the day. Passwords and private keys are stored encrypted.'),
       c.enabled ? h('p', {}, `Next copy: ${when(c.nextSyncAt)}. Next cleanup: ${when(c.nextCleanupAt)}.`) : h('p', { class: 'badge warn' }, 'Not running on schedule'),
       form, box,
       h('div', { class: 'row' }, start('sync', 'Run copy + restore now'), start('cleanup', 'Delete files now'), checkLatest, running ? h('span', { class: 'muted' }, `A ${running} is running...`) : '')),

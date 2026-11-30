@@ -58,7 +58,7 @@ async function restoreOne({ source, dest, cfg, item, log, now, cnfPath, tlog, ru
   const dir = cfg.dest.dir;
   const gz = px.join(dir, latest.name);
   const sql = gz.replace(/\.gz$/, '');
-  leftovers.push(gz + '.part', sql + '.part'); // removed if the run is stopped half way
+  leftovers.push(gz + '.part', sql + '.part', sql); // removed if the run is stopped half way
   const T = (step, fn, extra) => timed(tlog, run, latest.name, step, fn, extra);
   const t0 = Date.now();
   // Tells the screen what is happening right now, and writes a "started" line (the "done" line follows the step).
@@ -89,36 +89,52 @@ async function restoreOne({ source, dest, cfg, item, log, now, cnfPath, tlog, ru
   checkStop();
   log.info(`${item.prefix}: check passed in ${took(ts)}`);
 
-  begin(`extracting ${latest.name}`);
-  ts = Date.now();
-  await T('unzip', async () => {
-    r = await dest.exec(`gzip -dc -- ${q(gz)} > ${q(sql + '.part')} && mv -f -- ${q(sql + '.part')} ${q(sql)}`);
-    if (r.code !== 0) throw new Error(`Extract failed: ${r.text || 'exit ' + r.code}`);
-  });
-  checkStop();
-  log.info(`${item.prefix}: extracted to ${sql} in ${took(ts)}`);
-
-  leftovers.restoring = true;
-  begin(`restoring ${px.basename(sql)} into database ${item.database}`);
-  ts = Date.now();
-  await T('restore', async () => {
-    // Big dumps (dev_arjuna) stop on "packet too large" when the SERVER's max_allowed_packet is small. In MariaDB that
-    // variable is global-only (SET SESSION fails and made the client quit at once), so: the client limit goes on the
-    // command line, and the server limit is only checked. The permanent fix is in the server's config file.
-    const MIN_PACKET = 256 * 1024 * 1024;
-    const cur = await dest.exec(`mysql --defaults-extra-file=${q(cnfPath)} -N -B -e ${q('SELECT @@global.max_allowed_packet')} < /dev/null`);
-    const have = parseInt(String(cur.text || '').trim().split(/\s+/).pop(), 10);
-    if (!(have >= MIN_PACKET)) {
-      const g = await dest.exec(`mysql --defaults-extra-file=${q(cnfPath)} -e ${q('SET GLOBAL max_allowed_packet = 1073741824')} < /dev/null`);
-      if (g.code !== 0) {
-        log.warn(`${item.prefix}: server max_allowed_packet is ${have >= 0 ? fmtBytes(have) : 'unknown'} and cannot be raised from here. Large rows may fail. Permanent fix on the database server: add "max_allowed_packet=1G" under [mysqld] in /etc/mysql/mariadb.conf.d/50-server.cnf, then run "sudo systemctl restart mariadb".`);
+  // The extracted file is far bigger than the archive, so it goes as soon as the restore has ended, however it ended.
+  // The .sql.gz stays for the daily clean-up. (A stopped run removes its files from the `leftovers` list instead.)
+  const freeExtracted = async () => {
+    for (const file of [sql, sql + '.part']) {
+      try {
+        await dest.remove(file);
+        log.info(`${item.prefix}: deleted ${file === sql ? 'the extracted file' : 'the half-extracted file'} ${px.basename(file)} to free space (${latest.name} is kept)`);
+      } catch (e) {
+        if (!/ENOENT|no such file/i.test(e.message)) log.warn(`${item.prefix}: could not delete ${file}: ${e.message}`);
       }
     }
-    r = await dest.exec(`mysql --defaults-extra-file=${q(cnfPath)} --default-character-set=utf8mb4 --max-allowed-packet=1073741824 --force --database=${q(item.database)} < ${q(sql)}`);
-    if (r.code === 127) throw new Error(`The mysql client is not installed on ${dest.label}. On Ubuntu: sudo apt install mysql-client`);
-    // --force keeps importing after an SQL error; the exit code is then non-zero, which is not a failure here.
-    if (r.code !== 0 && FATAL_RESTORE.test(r.text || '')) throw new Error(`Restore into ${item.database} failed: ${r.text || 'exit ' + r.code}`);
-  }, `database ${item.database}`);
+  };
+  try {
+    begin(`extracting ${latest.name}`);
+    ts = Date.now();
+    await T('unzip', async () => {
+      r = await dest.exec(`gzip -dc -- ${q(gz)} > ${q(sql + '.part')} && mv -f -- ${q(sql + '.part')} ${q(sql)}`);
+      if (r.code !== 0) throw new Error(`Extract failed: ${r.text || 'exit ' + r.code}`);
+    });
+    checkStop();
+    log.info(`${item.prefix}: extracted to ${sql} in ${took(ts)}`);
+
+    leftovers.restoring = true;
+    begin(`restoring ${px.basename(sql)} into database ${item.database}`);
+    ts = Date.now();
+    await T('restore', async () => {
+      // Big dumps (dev_arjuna) stop on "packet too large" when the SERVER's max_allowed_packet is small. In MariaDB that
+      // variable is global-only (SET SESSION fails and made the client quit at once), so: the client limit goes on the
+      // command line, and the server limit is only checked. The permanent fix is in the server's config file.
+      const MIN_PACKET = 256 * 1024 * 1024;
+      const cur = await dest.exec(`mysql --defaults-extra-file=${q(cnfPath)} -N -B -e ${q('SELECT @@global.max_allowed_packet')} < /dev/null`);
+      const have = parseInt(String(cur.text || '').trim().split(/\s+/).pop(), 10);
+      if (!(have >= MIN_PACKET)) {
+        const g = await dest.exec(`mysql --defaults-extra-file=${q(cnfPath)} -e ${q('SET GLOBAL max_allowed_packet = 1073741824')} < /dev/null`);
+        if (g.code !== 0) {
+          log.warn(`${item.prefix}: server max_allowed_packet is ${have >= 0 ? fmtBytes(have) : 'unknown'} and cannot be raised from here. Large rows may fail. Permanent fix on the database server: add "max_allowed_packet=1G" under [mysqld] in /etc/mysql/mariadb.conf.d/50-server.cnf, then run "sudo systemctl restart mariadb".`);
+        }
+      }
+      r = await dest.exec(`mysql --defaults-extra-file=${q(cnfPath)} --default-character-set=utf8mb4 --max-allowed-packet=1073741824 --force --database=${q(item.database)} < ${q(sql)}`);
+      if (r.code === 127) throw new Error(`The mysql client is not installed on ${dest.label}. On Ubuntu: sudo apt install mysql-client`);
+      // --force keeps importing after an SQL error; the exit code is then non-zero, which is not a failure here.
+      if (r.code !== 0 && FATAL_RESTORE.test(r.text || '')) throw new Error(`Restore into ${item.database} failed: ${r.text || 'exit ' + r.code}`);
+    }, `database ${item.database}`);
+  } finally {
+    if (!isStopped()) await freeExtracted();
+  }
   checkStop();
   const withErrors = r.code !== 0;
   if (withErrors) {

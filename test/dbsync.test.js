@@ -93,7 +93,7 @@ cp "$cnf" "${out}/$db.cnf"
   return { root, src, dst, out, cfg, gz, done() { process.env.PATH = oldPath; fs.rmSync(root, { recursive: true, force: true }); } };
 }
 
-test('runSync copies only the newest file per database, extracts and restores it, removes the secret file', async () => {
+test('runSync copies only the newest file per database, extracts and restores it, then removes the extracted and secret files', async () => {
   const w = workspace();
   try {
     w.gz('dev_arjuna_20261102_000000.sql.gz', 'OLD ARJUNA');
@@ -102,8 +102,10 @@ test('runSync copies only the newest file per database, extracts and restores it
     const lines = [];
     const res = await runSync({ cfg: w.cfg, source: localTarget(), dest: localTarget(), now: () => new Date(2026, 10, 3, 2), onLine: (l) => lines.push(l) });
     assert.strictEqual(res.ok, true, res.lines.join('\n'));
-    assert.deepStrictEqual(fs.readdirSync(w.dst).sort(), [
-      'dev_arjuna_20261103_000000.sql', 'dev_arjuna_20261103_000000.sql.gz', 'dev_kenji_20261103_000000.sql', 'dev_kenji_20261103_000000.sql.gz']);
+    assert.deepStrictEqual(fs.readdirSync(w.dst).sort(), ['dev_arjuna_20261103_000000.sql.gz', 'dev_kenji_20261103_000000.sql.gz'], 'only the archives stay');
+    const at = (re) => lines.findIndex((l) => re.test(l));
+    assert.ok(at(/dev_arjuna: deleted the extracted file/) >= 0);
+    assert.ok(at(/dev_arjuna: deleted the extracted file/) < at(/dev_kenji: extracting/), 'space is freed before the next database is extracted');
     assert.strictEqual(fs.readFileSync(path.join(w.out, 'dev_arjuna.sql'), 'utf8'), 'SELECT 1; -- arjuna');
     assert.strictEqual(fs.readFileSync(path.join(w.out, 'dev_kenji.sql'), 'utf8'), 'SELECT 2; -- kenji');
     assert.match(fs.readFileSync(path.join(w.out, 'dev_kenji.cnf'), 'utf8'), /password="p w"/);
@@ -252,6 +254,44 @@ test('restore: a login or connection failure still fails that database', async (
   } finally { w.done(); }
 });
 
+test('the extracted file is removed when the restore fails; the archive is kept', async () => {
+  const w = workspace();
+  try {
+    w.gz('dev_arjuna_20261103_000000.sql.gz', 'A'); w.gz('dev_kenji_20261103_000000.sql.gz', 'K');
+    fs.writeFileSync(path.join(w.out, 'FAIL_dev_kenji'), "ERROR 1045 (28000): Access denied for user 'u'@'localhost'\n");
+    const res = await runSync({ cfg: w.cfg, source: localTarget(), dest: localTarget(), now: () => new Date(2026, 10, 3, 2) });
+    assert.strictEqual(res.ok, false);
+    assert.deepStrictEqual(fs.readdirSync(w.dst).sort(), ['dev_arjuna_20261103_000000.sql.gz', 'dev_kenji_20261103_000000.sql.gz']);
+  } finally { w.done(); }
+});
+
+test('a half-extracted file is removed when extracting fails (disk full)', async () => {
+  const w = workspace();
+  try {
+    w.gz('dev_arjuna_20261103_000000.sql.gz', 'A'); w.gz('dev_kenji_20261103_000000.sql.gz', 'K');
+    // gzip -t still passes; extracting writes part of the file and then runs out of space
+    const real = require('child_process').execSync('command -v gzip', { env: { PATH: '/usr/bin:/bin' } }).toString().trim();
+    fs.writeFileSync(path.join(w.root, 'bin', 'gzip'), `#!/bin/sh\nif [ "$1" = "-dc" ]; then echo partial; echo "gzip: stdout: No space left on device" >&2; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const res = await runSync({ cfg: w.cfg, source: localTarget(), dest: localTarget(), now: () => new Date(2026, 10, 3, 2) });
+    assert.strictEqual(res.ok, false);
+    assert.match(res.lines.join('\n'), /No space left on device/);
+    assert.deepStrictEqual(fs.readdirSync(w.dst).sort(), ['dev_arjuna_20261103_000000.sql.gz', 'dev_kenji_20261103_000000.sql.gz']);
+  } finally { w.done(); }
+});
+
+test('an extracted file that cannot be deleted is warned about and does not fail the restore', async () => {
+  const w = workspace();
+  try {
+    w.gz('dev_arjuna_20261103_000000.sql.gz', 'A'); w.gz('dev_kenji_20261103_000000.sql.gz', 'K');
+    const dest = localTarget();
+    const remove = dest.remove;
+    dest.remove = async (file) => { if (file.endsWith('.sql')) throw new Error('EPERM: operation not permitted'); return remove(file); };
+    const res = await runSync({ cfg: w.cfg, source: localTarget(), dest, now: () => new Date(2026, 10, 3, 2) });
+    assert.strictEqual(res.ok, true, res.summary);
+    assert.match(res.lines.join('\n'), /WARN dev_arjuna: could not delete .*dev_arjuna_20261103_000000\.sql: EPERM/);
+  } finally { w.done(); }
+});
+
 // ---- private-key login ----
 const { utils: sshUtils, Server: SshServer } = require('ssh2');
 const { sshTarget } = require('../src/dbsync/remote');
@@ -375,6 +415,7 @@ test('Stop: kills a running restore, ends the run as stopped, skips the next dat
     assert.match(fin.p.log, /partly loaded/);
     assert.ok(!fin.p.log.includes('dev_kenji: copying'), 'the second database was not started');
     assert.strictEqual(fs.existsSync(path.join(w.out, 'dev_kenji.sql')), false);
+    assert.deepStrictEqual(fs.readdirSync(w.dst), ['dev_arjuna_20261103_000000.sql.gz'], 'the extracted file is gone, the archive stays');
     let alive = true;
     try { process.kill(pid, 0); } catch (e) { alive = false; }
     assert.strictEqual(alive, false, 'the mysql process is gone');
